@@ -242,7 +242,7 @@ def portal(supplier):
                     date_max=required_on_site if required_on_site and required_on_site>=earliest else None
                     if required_on_site and required_on_site<earliest:
                         st.warning("The required-on-site date is inside the seven-day booking notice period. Please contact the Pontefract site team.")
-                        delivery_day=None
+                        delivery_day=required_on_site
                     else:
                         delivery_day=st.date_input("Delivery date",value=earliest,min_value=earliest,max_value=date_max,key="supplier_delivery_day")
                     st.markdown("#### Available delivery times")
@@ -260,7 +260,7 @@ def portal(supplier):
                         slot_time=time(minute//60,minute%60)
                         slot_start=datetime.combine(delivery_day,slot_time,TZ)
                         if slot_start<now()+timedelta(days=7): continue
-                        if latest and delivery_day>latest: continue
+                        if required_on_site and delivery_day>required_on_site: continue
                         shift_code=supplier_slot_shift_code(slot_start,shift_hours,shift_definitions)
                         if not shift_code or shift_code not in permitted: continue
                         is_available=supplier_slot_available(slot_start,unload_minutes,buffer_minutes,selected_area["id"],selected_rule.get("operators_required",1),permitted,existing_bookings)
@@ -294,8 +294,8 @@ def portal(supplier):
                         start=datetime.combine(delivery_day,time.fromisoformat(selected_slot["time"]),TZ)
                         if start<now()+timedelta(days=7):
                             st.error("Bookings must be requested at least seven days in advance.")
-                        elif latest and delivery_day>latest:
-                            st.error("That date is after the latest permitted delivery date on this purchase order.")
+                        elif required_on_site and delivery_day>required_on_site:
+                            st.error("That date is after the required-on-site date on this purchase order.")
                         elif quantity<=0:
                             st.error("Enter a delivery quantity greater than zero.")
                         else:
