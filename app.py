@@ -2,7 +2,6 @@ import hashlib
 import hmac
 import secrets
 import uuid
-from io import BytesIO
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -16,10 +15,10 @@ TZ = ZoneInfo("Europe/London")
 KP_RED = "#C8102E"
 ROLES = ["supervisor", "material_controller", "warehouse_manager", "administrator"]
 ROLE_LABELS = {"supervisor":"Team Captain","material_controller":"Material Controller","warehouse_manager":"Warehouse Manager","administrator":"Administrator"}
-PAGES = ["Dashboard","Delivery calendar","Booking management","Delivery arrivals","Orders & Excel upload","Warehouse resources","Products & delivery rules","Suppliers","Arrival reminder settings","Reports","User & role management"]
+PAGES = ["Dashboard","Delivery calendar","Booking management","Delivery arrivals","Purchase orders","Warehouse resources","Products & delivery rules","Suppliers","Arrival reminder settings","Reports","User & role management"]
 ROLE_PAGES = {
     "supervisor": set(PAGES[:4]),
-    "material_controller": set(PAGES[:4] + ["Orders & Excel upload","Products & delivery rules","Reports"]),
+    "material_controller": set(PAGES[:4] + ["Purchase orders","Products & delivery rules","Reports"]),
     "warehouse_manager": set(PAGES[:4] + ["Warehouse resources","Arrival reminder settings","Reports"]),
     "administrator": set(PAGES),
 }
@@ -438,147 +437,91 @@ def booking_management():
         except Exception as e: st.error(str(e))
 
 def orders_page():
-    st.subheader("Orders & Excel upload")
-    st.write("Upload the weekly PO workbook. The system previews changes and flags missing POs or quantity conflicts before anything is updated.")
-    template=pd.DataFrame(columns=["supplier_code","po_number","product","delivery_type","quantity","quantity_unit","due_date","latest_delivery_date","booking_permitted"])
-    buffer=BytesIO()
-    with pd.ExcelWriter(buffer,engine="openpyxl") as writer:
-        template.to_excel(writer,index=False,sheet_name="Purchase Orders")
-    st.download_button("Download Excel import template",buffer.getvalue(),"inbound-po-import-template.xlsx","application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-    up=st.file_uploader("Purchase order workbook",type=["xlsx","xls"])
-    if up:
-        try:
-            incoming=pd.read_excel(up)
-            st.dataframe(incoming,use_container_width=True)
-            required={"supplier_code","po_number","product"}
-            missing=required-set(incoming.columns)
-            if missing:
-                st.error("Missing columns: "+", ".join(sorted(missing)))
-            elif st.button("Compare workbook with current open POs",type="primary"):
-                suppliers={x["supplier_code"]:x for x in rows("suppliers")}
-                products={x["name"].lower():x for x in rows("products")}
-                existing=rows("purchase_orders")
-                existing_map={(x["supplier_id"],x["po_number"],x["product_id"]):x for x in existing}
-                candidates=[]; incoming_keys=set(); row_issues=[]
-                batch=db().table("po_import_batches").insert({"file_name":up.name,"uploaded_by_role":st.session_state.get("auth_role","material_controller"),"status":"preview","rows_total":len(incoming)}).execute().data
-                batch_id=batch[0]["id"] if batch else None
-                for idx,row in incoming.iterrows():
-                    code=str(row.get("supplier_code","")).strip()
-                    po=str(row.get("po_number","")).strip()
-                    prod=products.get(str(row.get("product","")).strip().lower())
-                    sup=suppliers.get(code)
-                    if not sup or not po or not prod:
-                        row_issues.append({"row":int(idx)+2,"issue":"Supplier, PO number or product could not be matched."}); continue
-                    def val(k):
-                        v=row.get(k)
-                        if v is None or pd.isna(v): return None
-                        if k in ("due_date","latest_delivery_date"): return pd.to_datetime(v).date().isoformat()
-                        return v
-                    key=(sup["id"],po,prod["id"]); incoming_keys.add(key)
-                    old=existing_map.get(key)
-                    payload={"supplier_id":sup["id"],"po_number":po,"product_id":prod["id"],"delivery_type":None if val("delivery_type") is None else str(val("delivery_type")),"quantity":val("quantity"),"quantity_unit":val("quantity_unit") or prod.get("quantity_unit"),"due_date":val("due_date"),"latest_delivery_date":val("latest_delivery_date"),"booking_permitted":True if val("booking_permitted") is None else bool(val("booking_permitted")),"source_file_name":up.name,"status":old.get("status","open") if old else "open"}
-                    conflict=None
-                    if old and old.get("quantity") is not None and payload["quantity"] is not None and float(payload["quantity"])<float(old["quantity"]):
-                        linked=[b for b in rows("bookings") if b.get("purchase_order_id")==old["id"] and b.get("status") in ("requested","alternative_proposed","confirmed","completed")]
-                        committed=sum(float(b.get("quantity") or 0) for b in linked)
-                        if float(payload["quantity"])<committed:
-                            conflict={"po_number":po,"supplier":sup["name"],"new_quantity":payload["quantity"],"committed_quantity":committed,"existing_quantity":old["quantity"],"purchase_order_id":old["id"],"supplier_id":sup["id"]}
-                            payload["quantity"]=old["quantity"]
-                    candidates.append({"payload":payload,"old":old,"conflict":conflict,"key":key})
-                missing_pos=[x for x in existing if x.get("status")=="open" and (x["supplier_id"],x["po_number"],x["product_id"]) not in incoming_keys]
-                st.session_state["po_import_preview"]={"batch_id":batch_id,"file_name":up.name,"candidates":candidates,"missing":missing_pos,"row_issues":row_issues}
-                st.rerun()
-        except Exception as e:
-            st.error(f"Could not read workbook: {e}")
-    preview=st.session_state.get("po_import_preview")
-    if preview:
-        st.markdown("### Import review")
-        st.write(f'Workbook: **{preview["file_name"]}** · {len(preview["candidates"])} matched row(s)')
-        if preview["row_issues"]:
-            st.warning("Rows needing correction: "+ " · ".join(f'Row {x["row"]}: {x["issue"]}' for x in preview["row_issues"]))
-        conflicts=[x for x in preview["candidates"] if x["conflict"]]
+    st.subheader("Purchase orders")
+    st.write("Enter a purchase order once, then add all the products covered by it. The required-on-site date applies to every line.")
+    suppliers=sorted([x for x in rows("suppliers") if x.get("active")],key=lambda x:x.get("name","").lower())
+    products=sorted([x for x in rows("products") if x.get("active")],key=lambda x:x.get("name","").lower())
+    if not suppliers or not products:
+        st.warning("You need at least one active supplier and product before entering a purchase order.")
+        return
+    supplier_options={f'{x["name"]} ({x.get("supplier_code") or "no code"})':x for x in suppliers}
+    product_options={x["name"]:x for x in products}
+    with st.form("manual_purchase_order_form",clear_on_submit=True):
+        st.markdown("### Purchase order details")
+        supplier_label=st.selectbox("Supplier",list(supplier_options))
+        po_number=st.text_input("PO number")
+        required_date=st.date_input("Required on site",value=local_now().date()+timedelta(days=7),min_value=local_now().date())
+        st.markdown("### Product line items")
+        line_count=st.number_input("Number of product lines",min_value=1,max_value=20,value=1,step=1)
+        lines=[]
+        for idx in range(int(line_count)):
+            st.markdown(f"**Line {idx+1}**")
+            c1,c2,c3=st.columns([2,1,1])
+            with c1:
+                product_name=st.selectbox("Product",list(product_options),key=f"po_product_{idx}")
+            product=product_options[product_name]
+            with c2:
+                quantity=st.number_input("Quantity",min_value=0.01,value=1.0,step=1.0,key=f"po_quantity_{idx}")
+            with c3:
+                unit=st.text_input("Unit",value=product.get("quantity_unit") or "",key=f"po_unit_{idx}")
+            lines.append({"product":product,"quantity":quantity,"unit":unit})
+        save=st.form_submit_button("Save purchase order",type="primary",use_container_width=True)
+    if save:
+        supplier=supplier_options[supplier_label]
+        if not po_number.strip():
+            st.error("Enter a PO number.")
+            return
+        if len({x["product"]["id"] for x in lines})!=len(lines):
+            st.error("Each product can only appear once on a PO. Combine quantities on the same product line.")
+            return
+        existing=rows("purchase_orders")
+        same_po=[x for x in existing if x.get("supplier_id")==supplier["id"] and str(x.get("po_number"," ")).strip().casefold()==po_number.strip().casefold()]
+        existing_by_product={x["product_id"]:x for x in same_po}
+        committed_statuses=("requested","alternative_proposed","confirmed","completed")
+        conflicts=[]
+        all_bookings=rows("bookings")
+        for line in lines:
+            old=existing_by_product.get(line["product"]["id"])
+            if old:
+                linked=[b for b in all_bookings if b.get("purchase_order_id")==old["id"] and b.get("status") in committed_statuses]
+                committed=sum(float(b.get("quantity") or 0) for b in linked)
+                if line["quantity"]<committed:
+                    conflicts.append(f'{line["product"]["name"]}: {committed:g} already booked/delivered')
         if conflicts:
-            st.warning("Quantity reductions below already booked or delivered quantities have been detected. The existing PO quantity will be retained for those rows; the lower figure will not be applied.")
-            for item in conflicts:
-                c=item["conflict"]
-                st.write(f'**{c["supplier"]} · PO {c["po_number"]}** — uploaded {c["new_quantity"]}; already committed {c["committed_quantity"]}; existing PO quantity {c["existing_quantity"]}.')
-        if preview["missing"]:
-            st.markdown("### Open POs missing from this upload")
-            st.caption("Nothing will be closed automatically. Choose what should happen to each missing PO.")
-            suppliers={x["id"]:x for x in rows("suppliers")}
-            products={x["id"]:x for x in rows("products")}
-            for item in preview["missing"]:
-                label=f'{suppliers.get(item["supplier_id"],{}).get("name","Supplier")} · {item["po_number"]} · {products.get(item["product_id"],{}).get("name","Product")} · outstanding PO quantity {item.get("quantity")}'
-                st.selectbox(label,["Keep open","Close PO","Investigate"],key=f'po_missing_{item["id"]}')
-        if st.button("Confirm PO updates",type="primary"):
-            created=updated=0
-            for item in preview["candidates"]:
-                payload=item["payload"]
-                try:
-                    saved=db().table("purchase_orders").upsert(payload,on_conflict="supplier_id,po_number,product_id").execute().data or []
-                    if item["old"]:
-                        updated+=1
-                    else:
-                        created+=1
-                        supplier=one("suppliers",id=payload["supplier_id"])
-                        product=one("products",id=payload["product_id"])
-                        if supplier and supplier.get("contact_email"):
-                            queue_email(
-                                supplier,
-                                f"New inbound purchase order {payload['po_number']} – KP Snacks Pontefract",
-                                "purchase_order_added",
-                                {
-                                    "purchase_order":payload["po_number"],
-                                    "supplier":supplier.get("name"),
-                                    "product":product.get("name") if product else "",
-                                    "quantity":payload.get("quantity"),
-                                    "quantity_unit":payload.get("quantity_unit"),
-                                    "due_date":payload.get("due_date"),
-                                    "latest_delivery_date":payload.get("latest_delivery_date"),
-                                    "status":"New purchase order added – please log in to the supplier portal to arrange a delivery booking. No delivery slot has been confirmed."
-                                }
-                            )
-                    if item["conflict"]:
-                        c=item["conflict"]
-                        db().table("po_import_issues").insert({"batch_id":preview["batch_id"],"purchase_order_id":c["purchase_order_id"],"supplier_id":c["supplier_id"],"po_number":c["po_number"],"issue_type":"quantity_below_committed","details":c,"resolution":None,"resolution_reason":None,"resolved_by_role":None,"resolved_at":None}).execute()
-                except Exception as ex:
-                    st.error(f'Could not update PO {payload["po_number"]}: {type(ex).__name__}')
-            for item in preview["missing"]:
-                decision=st.session_state.get(f'po_missing_{item["id"]}',"Keep open")
-                resolution={"Keep open":"kept_open","Close PO":"closed_by_material_controller","Investigate":"investigation_required"}[decision]
-                if decision=="Close PO":
-                    db().table("purchase_orders").update({"status":"closed","booking_permitted":False,"updated_at":local_now().isoformat()}).eq("id",item["id"]).eq("status","open").execute()
-                supplier=one("suppliers",id=item["supplier_id"])
-                db().table("po_import_issues").insert({"batch_id":preview["batch_id"],"purchase_order_id":item["id"],"supplier_id":item["supplier_id"],"po_number":item["po_number"],"issue_type":"missing_from_weekly_upload","details":{"supplier":supplier["name"] if supplier else ""},"resolution":resolution,"resolved_by_role":st.session_state.get("auth_role"),"resolved_at":local_now().isoformat() if decision!="Investigate" else None}).execute()
-            db().table("po_import_batches").update({"status":"applied","rows_created":created,"rows_updated":updated,"rows_flagged":len(conflicts)+len(preview["missing"])+len(preview["row_issues"]),"applied_at":local_now().isoformat()}).eq("id",preview["batch_id"]).execute()
-            st.session_state.pop("po_import_preview",None)
-            st.success(f"PO import complete: {created} new, {updated} updated. Missing POs were handled using your decisions; existing booking history was preserved.")
+            st.error("Entered quantity is below quantities already committed: "+"; ".join(conflicts)+". Increase the quantity or resolve existing bookings first.")
+            return
+        try:
+            summaries=[]
+            for line in lines:
+                product=line["product"]
+                payload={"supplier_id":supplier["id"],"po_number":po_number.strip(),"product_id":product["id"],"quantity":float(line["quantity"]),"quantity_unit":line["unit"].strip() or product.get("quantity_unit"),"due_date":required_date.isoformat(),"latest_delivery_date":None,"delivery_type":None,"booking_permitted":True,"status":"open"}
+                old=existing_by_product.get(product["id"])
+                if old:
+                    db().table("purchase_orders").update(payload).eq("id",old["id"]).execute()
+                else:
+                    db().table("purchase_orders").insert(payload).execute()
+                summaries.append(f'{product["name"]}: {line["quantity"]:g} {line["unit"] or product.get("quantity_unit") or ""}'.strip())
+            if not same_po and supplier.get("contact_email"):
+                queue_email(supplier,f"New inbound purchase order {po_number.strip()} – KP Snacks Pontefract","purchase_order_added",{"purchase_order":po_number.strip(),"supplier":supplier.get("name"),"product":"; ".join(summaries),"due_date":required_date.isoformat(),"status":"New purchase order added – please log in to the supplier portal to arrange delivery booking. The required-on-site date is shown above; no delivery slot has been confirmed."})
+            st.success(f"PO {po_number.strip()} saved with {len(lines)} product line(s).")
             st.rerun()
-        if st.button("Discard preview"):
-            st.session_state.pop("po_import_preview",None)
-            st.rerun()
-    st.markdown("### Quantity discrepancies awaiting Material Controller review")
-    for issue in [x for x in rows("po_import_issues") if x.get("issue_type")=="quantity_below_committed" and not x.get("resolved_at")]:
-        details=issue.get("details") or {}
-        supplier=one("suppliers",id=issue.get("supplier_id"))
-        st.warning(str(supplier.get("name") if supplier else "Supplier")+" · PO "+str(issue.get("po_number"))+" · existing "+str(details.get("existing_quantity"))+" · uploaded "+str(details.get("new_quantity"))+" · committed "+str(details.get("committed_quantity")))
-        choice=st.radio("Decision for PO "+str(issue.get("po_number")),["Keep existing quantity","Investigate further"],key="po_decision_"+issue["id"],horizontal=True)
-        note=st.text_input("Decision note",key="po_note_"+issue["id"])
-        if st.button("Record Material Controller decision",key="po_resolve_"+issue["id"]):
-            if not note.strip(): st.error("Enter a decision note.")
-            else:
-                resolution="kept_existing_quantity" if choice=="Keep existing quantity" else "investigation_required"
-                patch={"resolution":resolution,"resolution_reason":note.strip(),"resolved_by_role":st.session_state.get("auth_role"),"resolved_at":local_now().isoformat() if choice=="Keep existing quantity" else None}
-                db().table("po_import_issues").update(patch).eq("id",issue["id"]).execute()
-                st.success("Decision recorded."); st.rerun()
+        except Exception as exc:
+            st.error(f"Could not save the purchase order: {type(exc).__name__}: {exc}")
+    st.divider()
     st.markdown("### Current purchase orders")
     orders=rows("purchase_orders")
-    out=[]
-    for x in orders:
-        s=one("suppliers",id=x["supplier_id"]); p=one("products",id=x["product_id"])
-        out.append({"Supplier":s["name"] if s else "","PO":x["po_number"],"Product":p["name"] if p else "","Quantity":x.get("quantity"),"Due":x.get("due_date"),"Latest":x.get("latest_delivery_date"),"Status":x.get("status"),"Booking allowed":x.get("booking_permitted")})
-    if out: st.dataframe(pd.DataFrame(out),use_container_width=True,hide_index=True)
-
+    supplier_map={x["id"]:x for x in suppliers}
+    product_map={x["id"]:x for x in products}
+    grouped={}
+    for item in orders:
+        grouped.setdefault((item.get("supplier_id"),item.get("po_number")),[]).append(item)
+    output=[]
+    for (supplier_id,po_number),items in grouped.items():
+        supplier=supplier_map.get(supplier_id) or one("suppliers",id=supplier_id)
+        due_dates=sorted({x.get("due_date") for x in items if x.get("due_date")})
+        output.append({"Supplier":supplier.get("name") if supplier else "","PO":po_number,"Products":", ".join(product_map.get(x["product_id"],{}).get("name","") for x in items),"Line items":len(items),"Required on site":due_dates[0] if due_dates else "Not set","Status":"Closed" if all(x.get("status")=="closed" for x in items) else "Open"})
+    if output:
+        st.dataframe(pd.DataFrame(output),use_container_width=True,hide_index=True)
 def warehouse_page():
     st.subheader("Warehouse resources & staffing")
     shifts=rows("shift_definitions")
@@ -1025,7 +968,7 @@ def main():
         else: bootstrap()
     elif page=="Booking management": booking_management()
     elif page=="Delivery arrivals": arrival_page(db(), role)
-    elif page=="Orders & Excel upload": orders_page()
+    elif page=="Purchase orders": orders_page()
     elif page=="Warehouse resources": warehouse_page()
     elif page=="Products & delivery rules": rules_page()
     elif page=="Suppliers": suppliers_page()
