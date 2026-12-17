@@ -250,7 +250,7 @@ def portal(supplier):
                     if selected_slot and selected_slot.get("date")!=delivery_day.isoformat():
                         st.session_state.pop(selected_key,None)
                         selected_slot=None
-                    candidates=[]
+                    timeline_slots=[]
                     existing_bookings=db().table("bookings").select("id,delivery_area_id,scheduled_start,scheduled_end,buffer_minutes,status").in_("status",["requested","alternative_proposed","confirmed"]).execute().data or []
                     shift_hours=db().table("shift_hours").select("*").eq("active",True).execute().data or []
                     shift_definitions=db().table("shift_definitions").select("*").execute().data or []
@@ -261,24 +261,27 @@ def portal(supplier):
                         if latest and delivery_day>latest: continue
                         shift_code=supplier_slot_shift_code(slot_start,shift_hours,shift_definitions)
                         if not shift_code or shift_code not in permitted: continue
-                        if supplier_slot_available(slot_start,unload_minutes,buffer_minutes,selected_area["id"],selected_rule.get("operators_required",1),permitted,existing_bookings):
-                            candidates.append(slot_start)
-                    if not candidates:
-                        st.info("There are no available delivery times on this date. Please choose another date.")
+                        is_available=supplier_slot_available(slot_start,unload_minutes,buffer_minutes,selected_area["id"],selected_rule.get("operators_required",1),permitted,existing_bookings)
+                        timeline_slots.append((slot_start,is_available))
+                    if not timeline_slots:
+                        st.info("No delivery shifts are configured for this date. Please choose another date.")
                     else:
                         for hour in range(24):
-                            half_hours=[x for x in candidates if x.hour==hour]
-                            if not half_hours: continue
+                            hour_slots=[x for x in timeline_slots if x[0].hour==hour]
+                            if not hour_slots: continue
                             left,right=st.columns([1,5])
                             left.markdown(f"**{hour:02d}:00**")
                             with right:
                                 slot_cols=st.columns(2)
-                                for idx,slot_start in enumerate([datetime.combine(delivery_day,time(hour,minute),TZ) for minute in (0,30) if any(x.hour==hour and x.minute==minute for x in candidates)]):
+                                for idx,(slot_start,is_available) in enumerate(hour_slots):
                                     label=slot_start.strftime("%H:%M")
                                     chosen=selected_slot and selected_slot.get("time")==label
-                                    if slot_cols[idx].button(("✓ " if chosen else "")+label,key=f"slot_{supplier['id']}_{po['id']}_{delivery_day}_{label}",type="primary" if chosen else "secondary",use_container_width=True):
-                                        st.session_state[selected_key]={"date":delivery_day.isoformat(),"time":label}
-                                        st.rerun()
+                                    if is_available:
+                                        if slot_cols[idx].button(("✓ " if chosen else "")+label,key=f"slot_{supplier['id']}_{po['id']}_{delivery_day}_{label}",type="primary" if chosen else "secondary",use_container_width=True):
+                                            st.session_state[selected_key]={"date":delivery_day.isoformat(),"time":label}
+                                            st.rerun()
+                                    else:
+                                        slot_cols[idx].button(label+" · Unavailable",key=f"unavailable_{supplier['id']}_{po['id']}_{delivery_day}_{label}",disabled=True,use_container_width=True)
                     if selected_slot:
                         st.success(f"Selected arrival: {selected_slot['time']} on {delivery_day.strftime('%A %d %B %Y')}")
                     with st.form("supplier_booking_request"):
