@@ -111,8 +111,8 @@ def log_supplier_event(booking_id,event,old_status,new_status,reason=None):
 
 def request_booking(supplier,po,product,start,quantity,note):
     if start<now()+timedelta(days=7): raise ValueError("Bookings must be requested at least seven days in advance.")
-    if po.get("latest_delivery_date") and start.date()>date.fromisoformat(po["latest_delivery_date"]):
-        raise ValueError("The requested date is after the latest permitted delivery date on this purchase order.")
+    if po.get("due_date") and start.date()>date.fromisoformat(po["due_date"]):
+        raise ValueError("The requested date is after the required-on-site date on this purchase order.")
     if po.get("quantity") is not None:
         prior=rows_for_supplier("bookings",supplier["id"])
         used=sum(float(x.get("quantity") or 0) for x in prior if x.get("purchase_order_id")==po["id"] and x.get("status") in ("requested","alternative_proposed","confirmed","completed"))
@@ -238,11 +238,13 @@ def portal(supplier):
                     st.caption(f"Offload: {unload_minutes} minutes · Clearance buffer: {buffer_minutes} minutes · Start times every 30 minutes.")
                     st.write(f"**PO quantity:** {po.get('quantity') if po.get('quantity') is not None else 'Not specified'} {po.get('quantity_unit') or ''}")
                     earliest=now().date()+timedelta(days=7)
-                    if po.get("due_date"):
-                        earliest=max(earliest,date.fromisoformat(po["due_date"]))
-                    latest=date.fromisoformat(po["latest_delivery_date"]) if po.get("latest_delivery_date") else None
-                    date_max=latest if latest and latest>=earliest else None
-                    delivery_day=st.date_input("Delivery date",value=earliest,min_value=now().date()+timedelta(days=7),max_value=date_max,key="supplier_delivery_day")
+                    required_on_site=date.fromisoformat(po["due_date"]) if po.get("due_date") else None
+                    date_max=required_on_site if required_on_site and required_on_site>=earliest else None
+                    if required_on_site and required_on_site<earliest:
+                        st.warning("The required-on-site date is inside the seven-day booking notice period. Please contact the Pontefract site team.")
+                        delivery_day=None
+                    else:
+                        delivery_day=st.date_input("Delivery date",value=earliest,min_value=earliest,max_value=date_max,key="supplier_delivery_day")
                     st.markdown("#### Available delivery times")
                     st.caption("Select an available 30-minute start time. Slots account for existing bookings and the staffing capacity across the full offload and buffer period.")
                     selected_key=f"supplier_slot_{supplier['id']}_{po['id']}_{delivery_day.isoformat()}"
@@ -380,8 +382,8 @@ def portal(supplier):
                         st.error("Enter a reason for the request.")
                     elif action=="Change arrival time" and datetime.combine(new_day,new_time,TZ)<=now():
                         st.error("Choose a future date and time for the amended booking.")
-                    elif action=="Change arrival time" and selected.get("purchase_order_id") and (one("purchase_orders",id=selected["purchase_order_id"]) or {}).get("latest_delivery_date") and new_day>date.fromisoformat(one("purchase_orders",id=selected["purchase_order_id"])["latest_delivery_date"]):
-                        st.error("The amended date is after the latest permitted delivery date on this purchase order.")
+                    elif action=="Change arrival time" and selected.get("purchase_order_id") and (one("purchase_orders",id=selected["purchase_order_id"]) or {}).get("due_date") and new_day>date.fromisoformat(one("purchase_orders",id=selected["purchase_order_id"])["due_date"]):
+                        st.error("The amended date is after the required-on-site date on this purchase order.")
                     else:
                         if action=="Cancel booking":
                             proposed_start=selected["scheduled_start"]; proposed_end=selected["scheduled_end"]; duration=selected["duration_minutes"]; reason_text="CANCEL_REQUEST: "+reason
@@ -400,7 +402,7 @@ def portal(supplier):
         data=[]
         for po in own:
             product=one("products",id=po["product_id"])
-            data.append({"PO":po["po_number"],"Product":product["name"] if product else "","Quantity":po.get("quantity"),"Due date":po.get("due_date"),"Latest delivery":po.get("latest_delivery_date"),"Booking permitted":po.get("booking_permitted")})
+            data.append({"PO":po["po_number"],"Product":product["name"] if product else "","Quantity":po.get("quantity"),"Due date":po.get("due_date"),"Required on site":po.get("due_date"),"Booking permitted":po.get("booking_permitted")})
         if data:
             st.dataframe(pd.DataFrame(data),use_container_width=True,hide_index=True)
         else:
