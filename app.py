@@ -446,13 +446,13 @@ def orders_page():
         return
     supplier_options={f'{x["name"]} ({x.get("supplier_code") or "no code"})':x for x in suppliers}
     product_options={x["name"]:x for x in products}
+    line_count=st.number_input("Number of product lines",min_value=1,max_value=20,value=1,step=1)
     with st.form("manual_purchase_order_form",clear_on_submit=True):
         st.markdown("### Purchase order details")
         supplier_label=st.selectbox("Supplier",list(supplier_options))
         po_number=st.text_input("PO number")
         required_date=st.date_input("Required on site",value=local_now().date()+timedelta(days=7),min_value=local_now().date())
         st.markdown("### Product line items")
-        line_count=st.number_input("Number of product lines",min_value=1,max_value=20,value=1,step=1)
         lines=[]
         for idx in range(int(line_count)):
             st.markdown(f"**Line {idx+1}**")
