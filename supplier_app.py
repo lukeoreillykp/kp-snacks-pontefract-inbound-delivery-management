@@ -160,6 +160,51 @@ def sign_in():
         else:
             st.error('Sign-in failed. Check your supplier code, email and password or contact the Pontefract site team.')
 
+
+def supplier_slot_shift_code(start):
+    """Return the configured shift covering a local supplier slot start."""
+    weekday=start.isoweekday()
+    clock=start.time().replace(tzinfo=None)
+    for hours in db().table("shift_hours").select("*").eq("active",True).eq("iso_weekday",weekday).execute().data or []:
+        shift=one("shift_definitions",id=hours.get("shift_id"))
+        if not shift: continue
+        shift_start=time.fromisoformat(str(hours["start_time"]))
+        shift_end=time.fromisoformat(str(hours["end_time"]))
+        if hours.get("ends_next_day"):
+            if clock>=shift_start or clock<shift_end: return shift.get("shift_code")
+        elif shift_start<=clock<shift_end:
+            return shift.get("shift_code")
+    previous=7 if weekday==1 else weekday-1
+    for hours in db().table("shift_hours").select("*").eq("active",True).eq("iso_weekday",previous).eq("ends_next_day",True).execute().data or []:
+        shift=one("shift_definitions",id=hours.get("shift_id"))
+        if shift and clock<time.fromisoformat(str(hours["end_time"])):
+            return shift.get("shift_code")
+    return None
+
+def supplier_slot_available(start, duration_minutes, buffer_minutes, area_id, operators_required, permitted_shifts):
+    """Check area exclusivity and the same shift-by-shift staffing rule used at booking time."""
+    end=start+timedelta(minutes=duration_minutes+buffer_minutes)
+    for booking in db().table("bookings").select("id,delivery_area_id,scheduled_start,scheduled_end,buffer_minutes,status").in_("status",["requested","alternative_proposed","confirmed"]).execute().data or []:
+        if booking.get("delivery_area_id")!=area_id: continue
+        try:
+            other_start=datetime.fromisoformat(str(booking["scheduled_start"]).replace("Z","+00:00")).astimezone(TZ)
+            other_end=datetime.fromisoformat(str(booking["scheduled_end"]).replace("Z","+00:00")).astimezone(TZ)+timedelta(minutes=int(booking.get("buffer_minutes") or 0))
+            if start<other_end and end>other_start: return False
+        except Exception:
+            continue
+    try:
+        db().rpc("check_inbound_staffing_coverage",{
+            "p_start":start.isoformat(),
+            "p_end":end.isoformat(),
+            "p_operators_required":int(operators_required or 1),
+            "p_requires_dedicated":False,
+            "p_allowed_shifts":permitted_shifts or ["days","afternoons","nights"],
+            "p_exclude_booking":None
+        }).execute()
+        return True
+    except Exception:
+        return False
+
 def portal(supplier):
     st.write(f"Signed in as **{supplier['name']}**")
     if st.button("Sign out"):
@@ -176,38 +221,81 @@ def portal(supplier):
             if not available:
                 st.info("There are no currently bookable products on your open purchase orders.")
             else:
-                with st.form("supplier_booking_request"):
-                    po=st.selectbox("Purchase order",available,format_func=lambda x:x["po_number"])
-                    product=products.get(po["product_id"])
-                    st.write(f"**Product:** {product['name'] if product else '—'}")
-                    selected_rule=one("product_rules",product_id=po["product_id"])
-                    selected_area=one("delivery_areas",id=selected_rule["delivery_area_id"]) if selected_rule else None
-                    unload_minutes=int(selected_rule.get("standard_duration_minutes",60)) if selected_rule else 60
-                    buffer_minutes=int(selected_rule.get("buffer_minutes") if selected_rule and selected_rule.get("buffer_minutes") is not None else (selected_area or {}).get("buffer_minutes",20))
-                    st.caption(f"Planned offload: {unload_minutes} minutes, plus {buffer_minutes} minutes clearance buffer. Resource availability is checked across every shift covered by the full period, including shift handovers.")
+                po=st.selectbox("Purchase order",available,format_func=lambda x:x["po_number"],key="supplier_selected_po")
+                product=products.get(po["product_id"])
+                st.write(f"**Product:** {product['name'] if product else '—'}")
+                selected_rule=one("product_rules",product_id=po["product_id"])
+                selected_area=one("delivery_areas",id=selected_rule["delivery_area_id"]) if selected_rule else None
+                if not selected_rule or not selected_area:
+                    st.error("This product is not currently configured for delivery booking.")
+                else:
+                    unload_minutes=int(selected_rule.get("standard_duration_minutes",60))
+                    buffer_minutes=int(selected_rule.get("buffer_minutes") if selected_rule.get("buffer_minutes") is not None else selected_area.get("buffer_minutes",20))
+                    permitted=selected_rule.get("permitted_shifts") or ["days","afternoons","nights"]
+                    st.caption(f"Offload: {unload_minutes} minutes · Clearance buffer: {buffer_minutes} minutes · Start times every 30 minutes.")
                     st.write(f"**PO quantity:** {po.get('quantity') if po.get('quantity') is not None else 'Not specified'} {po.get('quantity_unit') or ''}")
                     earliest=now().date()+timedelta(days=7)
                     if po.get("due_date"):
                         earliest=max(earliest,date.fromisoformat(po["due_date"]))
-                    delivery_day=st.date_input("Requested delivery date",value=earliest,min_value=now().date()+timedelta(days=7))
-                    arrival=st.time_input("Preferred arrival time",value=time(8,0))
-                    quantity=st.number_input("Delivery quantity",min_value=0.0,value=float(po.get("quantity") or 0.0))
-                    note=st.text_area("Additional information for the site team",height=80)
-                    submit=st.form_submit_button("Request delivery booking",type="primary")
-                if submit:
-                    start=datetime.combine(delivery_day,arrival,TZ)
-                    if start<now()+timedelta(days=7):
-                        st.error("Bookings must be requested at least seven days in advance.")
-                    elif po.get("latest_delivery_date") and delivery_day>date.fromisoformat(po["latest_delivery_date"]):
-                        st.error("That date is after the latest permitted delivery date on this purchase order.")
-                    elif quantity<=0:
-                        st.error("Enter a delivery quantity greater than zero.")
+                    latest=date.fromisoformat(po["latest_delivery_date"]) if po.get("latest_delivery_date") else None
+                    date_max=latest if latest and latest>=earliest else None
+                    delivery_day=st.date_input("Delivery date",value=earliest,min_value=now().date()+timedelta(days=7),max_value=date_max,key="supplier_delivery_day")
+                    st.markdown("#### Available delivery times")
+                    st.caption("Select an available 30-minute start time. Slots account for existing bookings and the staffing capacity across the full offload and buffer period.")
+                    selected_key=f"supplier_slot_{supplier['id']}_{po['id']}_{delivery_day.isoformat()}"
+                    selected_slot=st.session_state.get(selected_key)
+                    if selected_slot and selected_slot.get("date")!=delivery_day.isoformat():
+                        st.session_state.pop(selected_key,None)
+                        selected_slot=None
+                    candidates=[]
+                    first_minute=0
+                    for minute in range(first_minute,24*60,30):
+                        slot_time=time(minute//60,minute%60)
+                        slot_start=datetime.combine(delivery_day,slot_time,TZ)
+                        if slot_start<now()+timedelta(days=7): continue
+                        if latest and delivery_day>latest: continue
+                        shift_code=supplier_slot_shift_code(slot_start)
+                        if not shift_code or shift_code not in permitted: continue
+                        if supplier_slot_available(slot_start,unload_minutes,buffer_minutes,selected_area["id"],selected_rule.get("operators_required",1),permitted):
+                            candidates.append(slot_start)
+                    if not candidates:
+                        st.info("There are no available delivery times on this date. Please choose another date.")
                     else:
-                        try:
-                            booking=request_booking(supplier,po,product,start,quantity,note)
-                            st.success(f"Request {booking['booking_reference']} has been submitted. It is pending site approval.")
-                        except Exception as exc:
-                            st.error(str(exc))
+                        for hour in range(24):
+                            half_hours=[x for x in candidates if x.hour==hour]
+                            if not half_hours: continue
+                            left,right=st.columns([1,5])
+                            left.markdown(f"**{hour:02d}:00**")
+                            with right:
+                                slot_cols=st.columns(2)
+                                for idx,slot_start in enumerate([datetime.combine(delivery_day,time(hour,minute),TZ) for minute in (0,30) if any(x.hour==hour and x.minute==minute for x in candidates)]):
+                                    label=slot_start.strftime("%H:%M")
+                                    chosen=selected_slot and selected_slot.get("time")==label
+                                    if slot_cols[idx].button(("✓ " if chosen else "")+label,key=f"slot_{supplier['id']}_{po['id']}_{delivery_day}_{label}",type="primary" if chosen else "secondary",use_container_width=True):
+                                        st.session_state[selected_key]={"date":delivery_day.isoformat(),"time":label}
+                                        st.rerun()
+                    if selected_slot:
+                        st.success(f"Selected arrival: {selected_slot['time']} on {delivery_day.strftime('%A %d %B %Y')}")
+                    with st.form("supplier_booking_request"):
+                        quantity=st.number_input("Delivery quantity",min_value=0.0,value=float(po.get("quantity") or 0.0))
+                        note=st.text_area("Additional information for the site team",height=80)
+                        submit=st.form_submit_button("Request delivery booking",type="primary",disabled=not bool(selected_slot))
+                    if submit:
+                        start=datetime.combine(delivery_day,time.fromisoformat(selected_slot["time"]),TZ)
+                        if start<now()+timedelta(days=7):
+                            st.error("Bookings must be requested at least seven days in advance.")
+                        elif latest and delivery_day>latest:
+                            st.error("That date is after the latest permitted delivery date on this purchase order.")
+                        elif quantity<=0:
+                            st.error("Enter a delivery quantity greater than zero.")
+                        else:
+                            try:
+                                booking=request_booking(supplier,po,product,start,quantity,note)
+                                st.session_state.pop(selected_key,None)
+                                st.success(f"Request {booking['booking_reference']} has been submitted. It is pending site approval.")
+                                st.rerun()
+                            except Exception as exc:
+                                st.error(str(exc))
     with bookings_tab:
         mine=rows_for_supplier("bookings",supplier["id"])
         if not mine:
