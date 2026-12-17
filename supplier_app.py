@@ -402,7 +402,7 @@ def portal(supplier):
         data=[]
         for po in own:
             product=one("products",id=po["product_id"])
-            data.append({"PO":po["po_number"],"Product":product["name"] if product else "","Quantity":po.get("quantity"),"Due date":po.get("due_date"),"Required on site":po.get("due_date"),"Booking permitted":po.get("booking_permitted")})
+            data.append({"PO":po["po_number"],"Product":product["name"] if product else "","Quantity":po.get("quantity"),"Required on site":po.get("due_date"),"Booking permitted":po.get("booking_permitted")})
         if data:
             st.dataframe(pd.DataFrame(data),use_container_width=True,hide_index=True)
         else:
