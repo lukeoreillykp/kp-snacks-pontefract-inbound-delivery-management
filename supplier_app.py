@@ -161,12 +161,14 @@ def sign_in():
             st.error('Sign-in failed. Check your supplier code, email and password or contact the Pontefract site team.')
 
 
-def supplier_slot_shift_code(start):
+def supplier_slot_shift_code(start, shift_hours, shift_definitions):
     """Return the configured shift covering a local supplier slot start."""
     weekday=start.isoweekday()
     clock=start.time().replace(tzinfo=None)
-    for hours in db().table("shift_hours").select("*").eq("active",True).eq("iso_weekday",weekday).execute().data or []:
-        shift=one("shift_definitions",id=hours.get("shift_id"))
+    shifts={x["id"]:x for x in shift_definitions}
+    for hours in shift_hours:
+        if int(hours.get("iso_weekday",0))!=weekday: continue
+        shift=shifts.get(hours.get("shift_id"))
         if not shift: continue
         shift_start=time.fromisoformat(str(hours["start_time"]))
         shift_end=time.fromisoformat(str(hours["end_time"]))
@@ -175,16 +177,17 @@ def supplier_slot_shift_code(start):
         elif shift_start<=clock<shift_end:
             return shift.get("shift_code")
     previous=7 if weekday==1 else weekday-1
-    for hours in db().table("shift_hours").select("*").eq("active",True).eq("iso_weekday",previous).eq("ends_next_day",True).execute().data or []:
-        shift=one("shift_definitions",id=hours.get("shift_id"))
+    for hours in shift_hours:
+        if int(hours.get("iso_weekday",0))!=previous or not hours.get("ends_next_day"): continue
+        shift=shifts.get(hours.get("shift_id"))
         if shift and clock<time.fromisoformat(str(hours["end_time"])):
             return shift.get("shift_code")
     return None
 
-def supplier_slot_available(start, duration_minutes, buffer_minutes, area_id, operators_required, permitted_shifts):
+def supplier_slot_available(start, duration_minutes, buffer_minutes, area_id, operators_required, permitted_shifts, existing_bookings):
     """Check area exclusivity and the same shift-by-shift staffing rule used at booking time."""
     end=start+timedelta(minutes=duration_minutes+buffer_minutes)
-    for booking in db().table("bookings").select("id,delivery_area_id,scheduled_start,scheduled_end,buffer_minutes,status").in_("status",["requested","alternative_proposed","confirmed"]).execute().data or []:
+    for booking in existing_bookings:
         if booking.get("delivery_area_id")!=area_id: continue
         try:
             other_start=datetime.fromisoformat(str(booking["scheduled_start"]).replace("Z","+00:00")).astimezone(TZ)
@@ -248,15 +251,17 @@ def portal(supplier):
                         st.session_state.pop(selected_key,None)
                         selected_slot=None
                     candidates=[]
-                    first_minute=0
-                    for minute in range(first_minute,24*60,30):
+                    existing_bookings=db().table("bookings").select("id,delivery_area_id,scheduled_start,scheduled_end,buffer_minutes,status").in_("status",["requested","alternative_proposed","confirmed"]).execute().data or []
+                    shift_hours=db().table("shift_hours").select("*").eq("active",True).execute().data or []
+                    shift_definitions=db().table("shift_definitions").select("*").execute().data or []
+                    for minute in range(0,24*60,30):
                         slot_time=time(minute//60,minute%60)
                         slot_start=datetime.combine(delivery_day,slot_time,TZ)
                         if slot_start<now()+timedelta(days=7): continue
                         if latest and delivery_day>latest: continue
-                        shift_code=supplier_slot_shift_code(slot_start)
+                        shift_code=supplier_slot_shift_code(slot_start,shift_hours,shift_definitions)
                         if not shift_code or shift_code not in permitted: continue
-                        if supplier_slot_available(slot_start,unload_minutes,buffer_minutes,selected_area["id"],selected_rule.get("operators_required",1),permitted):
+                        if supplier_slot_available(slot_start,unload_minutes,buffer_minutes,selected_area["id"],selected_rule.get("operators_required",1),permitted,existing_bookings):
                             candidates.append(slot_start)
                     if not candidates:
                         st.info("There are no available delivery times on this date. Please choose another date.")
