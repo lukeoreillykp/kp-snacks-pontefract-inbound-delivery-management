@@ -494,7 +494,7 @@ def orders_page():
             summaries=[]
             for line in lines:
                 product=line["product"]
-                payload={"supplier_id":supplier["id"],"po_number":po_number.strip(),"product_id":product["id"],"quantity":float(line["quantity"]),"quantity_unit":line["unit"].strip() or product.get("quantity_unit"),"due_date":required_date.isoformat(),"latest_delivery_date":None,"delivery_type":None,"booking_permitted":True,"status":"open"}
+                payload={"supplier_id":supplier["id"],"po_number":po_number.strip(),"product_id":product["id"],"quantity":float(line["quantity"]),"quantity_unit":line["unit"].strip() or product.get("quantity_unit"),"due_date":required_date.isoformat(),"delivery_type":None,"booking_permitted":True,"status":"open"}
                 old=existing_by_product.get(product["id"])
                 if old:
                     db().table("purchase_orders").update(payload).eq("id",old["id"]).execute()
@@ -808,7 +808,7 @@ def supplier_portal():
             if go:
                 start=datetime.combine(day,tm,TZ)
                 if start<local_now()+timedelta(days=7): st.error("Supplier bookings must be requested at least seven days in advance.")
-                elif po.get("latest_delivery_date") and day>date.fromisoformat(po["latest_delivery_date"]): st.error("Requested date is after the latest permitted delivery date.")
+                elif po.get("due_date") and day>date.fromisoformat(po["due_date"]): st.error("Requested date is after the required-on-site date.")
                 elif product is None or not product["active"]: st.error("This product is not currently bookable.")
                 else:
                     try:
@@ -870,7 +870,7 @@ def supplier_portal():
         else: st.info("No bookings yet.")
     with tabs[2]:
         own=[x for x in rows("purchase_orders") if x["supplier_id"]==s["id"]]
-        st.dataframe(pd.DataFrame([{"PO":x["po_number"],"Product":(one("products",id=x["product_id"]) or {}).get("name"),"Quantity":x.get("quantity"),"Due":x.get("due_date"),"Latest":x.get("latest_delivery_date"),"Bookable":x.get("booking_permitted")} for x in own]),use_container_width=True,hide_index=True)
+        st.dataframe(pd.DataFrame([{"PO":x["po_number"],"Product":(one("products",id=x["product_id"]) or {}).get("name"),"Quantity":x.get("quantity"),"Required on site":x.get("due_date"),"Bookable":x.get("booking_permitted")} for x in own]),use_container_width=True,hide_index=True)
 
 def reports_page():
     st.subheader("Reports & audit")
