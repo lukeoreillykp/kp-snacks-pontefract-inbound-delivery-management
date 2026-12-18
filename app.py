@@ -580,7 +580,7 @@ def warehouse_page():
         rostered_extra=[p for p in staff if p.get("staff_group")=="additional_operator" and roster_code(p,local_now().date())==code]
         absent_count=0
         for person in staff:
-            if roster_code(person,local_now().date())==code and any(a.get("assignment_type") in ("holiday","absence") for a in assignment_for(person,local_now().date())):
+            if person.get("staff_group")=="main_team" and person.get("team_colour") and roster_code(person,local_now().date())==code and any(a.get("assignment_type") in ("holiday","absence") for a in assignment_for(person,local_now().date())):
                 absent_count+=1
         carl_extra=1 if any(p.get("display_name","").strip().lower()=="carl everitt" and roster_code(p,local_now().date())==code and not any(a.get("assignment_type") in ("holiday","absence") for a in assignment_for(p,local_now().date())) for p in staff) else 0
         available=max(0,headcount-absent_count)+carl_extra
@@ -613,7 +613,7 @@ def warehouse_page():
         def style_calendar(row):
             return ["" if col=="Staff member" else style_map.get(row[col],"") for col in row.index]
         styled=calendar_df.style.apply(style_calendar,axis=1)
-        config={"Staff member":st.column_config.TextColumn("Staff member",disabled=True, pinned=True)}
+        config={"Staff member":st.column_config.TextColumn("Staff member",disabled=True)}
         for label in labels[1:]:
             config[label]=st.column_config.SelectboxColumn(label,options=["","Holiday","Sickness","Training"],required=False,width="small")
         edited=st.data_editor(styled,column_config=config,hide_index=True,use_container_width=False,height=min(720,90+len(staff)*36),key=f"absence_calendar_{month_start.isoformat()}",disabled=["Staff member"],)
