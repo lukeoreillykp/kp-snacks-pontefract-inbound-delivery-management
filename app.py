@@ -15,11 +15,11 @@ TZ = ZoneInfo("Europe/London")
 KP_RED = "#C8102E"
 ROLES = ["supervisor", "material_controller", "warehouse_manager", "administrator"]
 ROLE_LABELS = {"supervisor":"Team Captain","material_controller":"Material Controller","warehouse_manager":"Warehouse Manager","administrator":"Administrator"}
-PAGES = ["Dashboard","Delivery calendar","Booking management","Delivery arrivals","Purchase orders","Warehouse resources","Products & delivery rules","Suppliers","Arrival reminder settings","Reports","User & role management"]
+PAGES = ["Dashboard","Delivery calendar","Booking management","Delivery arrivals","Purchase orders","Shift staffing","Products & delivery rules","Suppliers","Arrival reminder settings","Reports","User & role management"]
 ROLE_PAGES = {
     "supervisor": set(PAGES[:4]),
     "material_controller": set(PAGES[:4] + ["Purchase orders","Products & delivery rules","Reports"]),
-    "warehouse_manager": set(PAGES[:4] + ["Warehouse resources","Arrival reminder settings","Reports"]),
+    "warehouse_manager": set(PAGES[:4] + ["Shift staffing","Arrival reminder settings","Reports"]),
     "administrator": set(PAGES),
 }
 ACTIVE_BOOKING = ["requested","alternative_proposed","confirmed"]
@@ -1033,7 +1033,7 @@ def main():
     elif page=="Booking management": booking_management()
     elif page=="Delivery arrivals": arrival_page(db(), role)
     elif page=="Purchase orders": orders_page()
-    elif page=="Warehouse resources": warehouse_page()
+    elif page=="Shift staffing": warehouse_page()
     elif page=="Products & delivery rules": rules_page()
     elif page=="Suppliers": suppliers_page()
     elif page=="Arrival reminder settings":
