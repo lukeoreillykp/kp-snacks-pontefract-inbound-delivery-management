@@ -523,67 +523,148 @@ def orders_page():
     if output:
         st.dataframe(pd.DataFrame(output),use_container_width=True,hide_index=True)
 def warehouse_page():
-    st.subheader("Warehouse resources & staffing")
+    st.subheader("Shift staffing")
+    st.caption("Team headcounts and captains follow the rota automatically. Record individual holidays, sickness and training in the monthly calendar below.")
+
+    selected_month=st.date_input("Month",value=local_now().date().replace(day=1),key="staffing_month")
+    month_start=selected_month.replace(day=1)
+    next_month=(month_start.replace(day=28)+timedelta(days=4)).replace(day=1)
+    month_end=next_month-timedelta(days=1)
+    month_dates=[month_start+timedelta(days=i) for i in range((month_end-month_start).days+1)]
+
+    staff=[x for x in rows("staff_members") if x.get("active")]
+    staff.sort(key=lambda x:(x.get("staff_group")!="main_team",x.get("team_colour") or "",x.get("display_name","")))
     shifts=rows("shift_definitions")
-    day=st.date_input("Staffing plan date",value=local_now().date())
-    current=[x for x in rows("staffing_plans") if x["plan_date"]==day.isoformat()]
-    for shift in shifts:
-        existing=next((x for x in current if x["shift_id"]==shift["id"]),None)
-        captain=team_captain_for_shift(shift["shift_code"],day)
-        if captain and captain.get("captain"):
-            st.caption(f"{captain['team']} Team · Team Captain: {captain['captain']}")
-        with st.form(f"staff_{shift['shift_code']}"):
-            st.markdown(f"**{shift['display_name']}**")
-            team_counts=one("app_settings",setting_key="team_headcounts")
-            team_counts=(team_counts or {}).get("setting_value") or {}
-            team_count=int(team_counts.get((captain or {}).get("team","").lower(),0) or 0)
-            defaults={"days":4,"afternoons":3,"nights":4}
-            planned_head=team_count if team_count>0 else (int(existing["main_team_headcount"]) if existing else 0)
-            head=st.number_input("Team headcount (including Team Captain)",0,30,planned_head)
-            if captain and team_count==0:
-                st.warning(f"Set the {captain['team']} team's total headcount here. It will then follow that team through the rota.")
-            if captain and captain.get("team"):
-                st.caption(f"{captain['team']} team · this total includes {captain['captain'] or 'the Team Captain'}. The headcount follows this team as its shift rotates.")
-            holiday=st.number_input("People on holiday (maximum 1 per shift)",0,1,int(existing["people_on_holiday"]) if existing else 0)
-            carl_rostered=individual_shift_for_date("Carl Everitt",day)==shift["shift_code"]
-            carl_absent=any(
-                a.get("staff_member_id")==next((p["id"] for p in rows("staff_members") if p.get("active") and p.get("display_name","").strip().lower()=="carl everitt"),None)
-                and a.get("assignment_type") in ("holiday","absence")
-                and a.get("shift_id")==shift["id"]
-                and str(a.get("starts_at",""))<datetime.combine(day+timedelta(days=1),time(0),TZ).isoformat()
-                and str(a.get("ends_at",""))>datetime.combine(day,time(0),TZ).isoformat()
-                for a in rows("staff_shift_assignments")
-            )
-            if carl_rostered and not carl_absent:
-                st.caption("Carl Everitt is automatically included in this shift's available headcount.")
-            else:
-                st.caption("Carl Everitt is not included in this shift's headcount (not rostered or recorded absent).")
-            bulk_staff=dedicated_bulk_staff_for_shift(shift["shift_code"],day)
-            bulk=bool(bulk_staff)
-            if bulk_staff:
-                st.caption("Dedicated bulk operator automatically available: "+", ".join(x["display_name"] for x in bulk_staff))
-            else:
-                st.caption("No dedicated bulk operator rostered and available on this shift.")
-            note=st.text_input("Notes",value=existing.get("notes","") if existing else "")
-            save=st.form_submit_button("Save shift plan")
-        if save:
-            if captain and captain.get("team"):
-                team_counts[(captain["team"].lower())]=int(head)
-                db().table("app_settings").upsert({"setting_key":"team_headcounts","setting_value":team_counts,"description":"Total operators per colour team, including the Team Captain."},on_conflict="setting_key").execute()
-            payload={"plan_date":day.isoformat(),"shift_id":shift["id"],"main_team_headcount":head,"people_on_holiday":holiday,"additional_operator_available":False,"additional_operator_count":0,"bulk_operator_available":bulk,"protected_outbound_headcount":2,"notes":note}
-            db().table("staffing_plans").upsert(payload,on_conflict="plan_date,shift_id").execute()
-            st.success(f"{shift['display_name']} staffing saved."); st.rerun()
-    st.caption("Capacity planning automatically includes Carl Everitt when his individual rota places him on Days or Afternoons and he is not recorded absent. Two people remain protected for outbound/palletisation. Colour-team headcounts include the Team Captain and follow the team through its weekly shift rotation.")
-    st.markdown("### Staff / absence register")
-    with st.form("staff_add"):
-        name=st.text_input("Staff display name")
-        group=st.selectbox("Staff group",["main_team","additional_operator","dedicated_bulk"])
-        team_colour=st.selectbox("Colour team",["yellow","red","blue","Not assigned"],disabled=group!="main_team")
-        add=st.form_submit_button("Add staff member")
-    if add and name.strip():
-        db().table("staff_members").insert({"display_name":name.strip(),"staff_group":group,"active":True,"team_colour":team_colour if group=="main_team" and team_colour!="Not assigned" else None}).execute(); st.success("Staff member added."); st.rerun()
-    staff=rows("staff_members")
+    shift_by_id={x["id"]:x for x in shifts}
+    shift_by_code={x["shift_code"]:x for x in shifts}
+    assignments=rows("staff_shift_assignments")
+    team_counts_rec=one("app_settings",setting_key="team_headcounts") or {}
+    team_counts=team_counts_rec.get("setting_value") or {}
+
+    def roster_code(person,on_date):
+        name=person.get("display_name","")
+        individual=individual_shift_for_date(name,on_date)
+        if individual:
+            return individual
+        colour=person.get("team_colour")
+        if colour:
+            return team_shift_for_date(colour,on_date)
+        allowed=person.get("allowed_shift_codes") or []
+        return allowed[0] if len(allowed)==1 else None
+
+    def assignment_for(person,on_date):
+        day_start=datetime.combine(on_date,time(0),TZ)
+        day_end=day_start+timedelta(days=1)
+        matches=[]
+        for item in assignments:
+            if item.get("staff_member_id")!=person["id"]:
+                continue
+            try:
+                astart=datetime.fromisoformat(str(item["starts_at"]).replace("Z","+00:00")).astimezone(TZ)
+                aend=datetime.fromisoformat(str(item["ends_at"]).replace("Z","+00:00")).astimezone(TZ)
+                if astart<day_end and aend>day_start:
+                    matches.append(item)
+            except Exception:
+                continue
+        return matches
+
+    st.markdown("### Staffing by shift")
+    summary=[]
+    for code in ("days","afternoons","nights"):
+        shift=shift_by_code.get(code)
+        if not shift:
+            continue
+        captain=team_captain_for_shift(code,local_now().date())
+        team_key=(captain or {}).get("team","").lower()
+        headcount=int(team_counts.get(team_key,0) or 0) if team_key else 0
+        rostered_extra=[p for p in staff if p.get("staff_group")=="additional_operator" and roster_code(p,local_now().date())==code]
+        absent_count=0
+        for person in staff:
+            if roster_code(person,local_now().date())==code and any(a.get("assignment_type") in ("holiday","absence") for a in assignment_for(person,local_now().date())):
+                absent_count+=1
+        carl_extra=1 if any(p.get("display_name","").strip().lower()=="carl everitt" and roster_code(p,local_now().date())==code and not any(a.get("assignment_type") in ("holiday","absence") for a in assignment_for(p,local_now().date())) for p in staff) else 0
+        available=max(0,headcount-absent_count)+carl_extra
+        bulk_people=[p["display_name"] for p in staff if p.get("staff_group")=="dedicated_bulk" and roster_code(p,local_now().date())==code and not any(a.get("assignment_type") in ("holiday","absence") for a in assignment_for(p,local_now().date()))]
+        summary.append({"Shift":shift.get("display_name",code.title()),"Team":(captain or {}).get("team","—"),"Captain":(captain or {}).get("captain","—"),"Team headcount":headcount,"Absences":absent_count,"Available operators":available,"Bulk cover":"Yes" if bulk_people else "No"})
+    if summary:
+        st.dataframe(pd.DataFrame(summary),use_container_width=True,hide_index=True)
+    st.caption("Available operators are calculated from the colour-team headcount, recorded absences and Carl Everitt's individual rota. Two operators remain protected for outbound/palletisation in the inbound capacity calculation.")
+
+    st.markdown("### Monthly absence calendar")
+    st.caption("Select a cell to record or change that person's status for that date. Holidays are yellow, sickness is red and training is blue. The person's shift is assigned automatically from their rota.")
     if staff:
+        labels=[""]+[f"{d.day:02d} {d.strftime('%a')}" for d in month_dates]
+        calendar_rows=[]
+        baseline={}
+        for person in staff:
+            row={"Staff member":person["display_name"]}
+            for d,label in zip(month_dates,labels[1:]):
+                current=assignment_for(person,d)
+                types={x.get("assignment_type") for x in current}
+                value=""
+                if "holiday" in types: value="Holiday"
+                elif "absence" in types: value="Sickness"
+                elif "training" in types: value="Training"
+                row[label]=value
+                baseline[(person["id"],d)]=value
+            calendar_rows.append(row)
+        calendar_df=pd.DataFrame(calendar_rows,columns=["Staff member"]+labels[1:])
+        style_map={"Holiday":"background-color: #fff2a8; color: #6b5200;","Sickness":"background-color: #ffc7ce; color: #8a1020;","Training":"background-color: #cfe8ff; color: #123d63;"}
+        def style_calendar(row):
+            return ["" if col=="Staff member" else style_map.get(row[col],"") for col in row.index]
+        styled=calendar_df.style.apply(style_calendar,axis=1)
+        config={"Staff member":st.column_config.TextColumn("Staff member",disabled=True, pinned=True)}
+        for label in labels[1:]:
+            config[label]=st.column_config.SelectboxColumn(label,options=["","Holiday","Sickness","Training"],required=False,width="small")
+        edited=st.data_editor(styled,column_config=config,hide_index=True,use_container_width=False,height=min(720,90+len(staff)*36),key=f"absence_calendar_{month_start.isoformat()}",disabled=["Staff member"],)
+        changes=[]
+        for row_index,person in enumerate(staff):
+            edited_row=edited.iloc[row_index]
+            for d,label in zip(month_dates,labels[1:]):
+                new_value=str(edited_row.get(label) or "")
+                old_value=baseline.get((person["id"],d),"")
+                if new_value!=old_value:
+                    changes.append((person,d,new_value))
+        if changes:
+            for person,d,new_value in changes:
+                existing_day=assignment_for(person,d)
+                # Remove the existing date-specific portion, preserving any other days in a multi-day record.
+                for item in existing_day:
+                    try:
+                        astart=datetime.fromisoformat(str(item["starts_at"]).replace("Z","+00:00")).astimezone(TZ).date()
+                        aend=(datetime.fromisoformat(str(item["ends_at"]).replace("Z","+00:00")).astimezone(TZ)-timedelta(microseconds=1)).date()
+                    except Exception:
+                        continue
+                    db().table("staff_shift_assignments").delete().eq("id",item["id"]).execute()
+                    for keep_day in (astart+timedelta(days=i) for i in range(max(0,(aend-astart).days+1))):
+                        if keep_day==d:
+                            continue
+                        old_shift=shift_by_id.get(item.get("shift_id"))
+                        if old_shift:
+                            db().table("staff_shift_assignments").insert({"staff_member_id":person["id"],"shift_id":old_shift["id"],"starts_at":datetime.combine(keep_day,time(0),TZ).isoformat(),"ends_at":datetime.combine(keep_day+timedelta(days=1),time(0),TZ).isoformat(),"assignment_type":item.get("assignment_type"),"notes":item.get("notes")}).execute()
+                if new_value:
+                    code=roster_code(person,d)
+                    shift=shift_by_code.get(code)
+                    if not shift:
+                        st.error(f"Cannot determine the rostered shift for {person['display_name']} on {d.strftime('%d/%m/%Y')}; no absence was saved.")
+                        continue
+                    assignment_type={"Holiday":"holiday","Sickness":"absence","Training":"training"}[new_value]
+                    db().table("staff_shift_assignments").insert({"staff_member_id":person["id"],"shift_id":shift["id"],"starts_at":datetime.combine(d,time(0),TZ).isoformat(),"ends_at":datetime.combine(d+timedelta(days=1),time(0),TZ).isoformat(),"assignment_type":assignment_type,"notes":None}).execute()
+            st.success(f"Saved {len(changes)} calendar change(s).")
+            st.rerun()
+    else:
+        st.info("No active staff members are registered.")
+
+    with st.expander("Manage staff list"):
+        with st.form("staff_add"):
+            name=st.text_input("Staff display name")
+            group=st.selectbox("Staff group",["main_team","additional_operator","dedicated_bulk"])
+            team_colour=st.selectbox("Colour team",["yellow","red","blue","Not assigned"],disabled=group!="main_team")
+            add=st.form_submit_button("Add staff member")
+        if add and name.strip():
+            db().table("staff_members").insert({"display_name":name.strip(),"staff_group":group,"active":True,"team_colour":team_colour if group=="main_team" and team_colour!="Not assigned" else None}).execute()
+            st.success("Staff member added.")
+            st.rerun()
         for person in staff:
             with st.expander(f"{person['display_name']} · {person.get('team_colour') or person['staff_group']}"):
                 with st.form("staff_edit_"+person["id"]):
@@ -595,27 +676,10 @@ def warehouse_page():
                     save_person=st.form_submit_button("Save staff details")
                 if save_person:
                     db().table("staff_members").update({"staff_group":new_group,"team_colour":new_colour if new_group=="main_team" and new_colour!="Not assigned" else None,"active":active}).eq("id",person["id"]).execute()
-                    st.success("Staff details saved."); st.rerun()
-        st.caption("Carl Everitt follows his own weekly Days/Afternoons rota. Colour-team members follow their team's three-shift weekly rotation.")
-    if staff:
-        selected=st.selectbox("Record holiday / sickness / training for",staff,format_func=lambda x:x["display_name"])
-        selected_shift=st.selectbox("Shift",shifts,format_func=lambda x:x["display_name"])
-        with st.form("absence"):
-            typ=st.selectbox("Assignment type",["holiday","absence","training","other"])
-            start=st.date_input("From",value=day); end=st.date_input("To",value=day)
-            note=st.text_input("Notes")
-            save=st.form_submit_button("Save absence")
-        if save:
-            if end<start: st.error("End date must be on or after start date.")
-            else:
-                existing_holidays=[x for x in rows("staff_shift_assignments") if x.get("assignment_type")=="holiday" and x.get("shift_id")==selected_shift["id"] and x.get("staff_member_id")!=selected["id"] and str(x["starts_at"])[:10]<=(end+timedelta(days=1)).isoformat() and str(x["ends_at"])[:10]>start.isoformat()]
-                if typ=="holiday" and existing_holidays:
-                    st.error("Only one person can be on holiday from this shift at a time.")
-                else:
-                    db().table("staff_shift_assignments").insert({"staff_member_id":selected["id"],"shift_id":selected_shift["id"],"starts_at":datetime.combine(start,time(0),TZ).isoformat(),"ends_at":datetime.combine(end+timedelta(days=1),time(0),TZ).isoformat(),"assignment_type":typ,"notes":note}).execute()
-                    st.success("Absence record saved."); st.rerun()
+                    st.success("Staff details saved.")
+                    st.rerun()
     st.markdown("### Inbound resource availability")
-    st.caption("Operator availability is checked automatically against each shift's staffing plan, existing two-person warehouse/palletisation protection, absences and other active bookings. No individual operator allocation is required.")
+    st.caption("Inbound capacity is checked automatically for each shift segment against rostered operators, holidays, sickness, the existing two-person outbound protection and other active bookings. No individual operator allocation is required.")
 
 def rules_page():
     st.subheader("Products & delivery rules")
